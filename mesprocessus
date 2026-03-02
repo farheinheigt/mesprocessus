@@ -1,0 +1,551 @@
+#!/usr/bin/env zsh
+
+setopt errexit nounset pipefail
+
+THIS_DIR="${0:A:h}"
+SCRIPT_PATH="${0:A}"
+
+UI_MODE="mestableaux"
+SORT_BY="name"
+LIMIT=0
+ACTION=""
+PID_INPUT=""
+ID_INPUT=""
+REFRESH_TABLE_PATH=""
+REFRESH_HOOKS_PATH=""
+INTERNAL_REFRESH=0
+SILENT_MODE=0
+
+TMP_DIR=""
+PROCESS_TSV=""
+PROCESS_TSV_RAW=""
+PROCESS_TSV_SELECTED=""
+PROCESS_TSV_NUMBERED=""
+HOOKS_JSON=""
+
+usage() {
+  cat <<'USAGE'
+Usage: mesprocessus [options]
+
+Liste les processus avec mestableaux (par defaut) et propose des actions (info=witr, kill, witr).
+
+Options:
+  --ui <mestableaux|mestables|tabiew|plain>
+                              Mode d'affichage (defaut: mestableaux)
+  --sort <cpu|mem|rss|pid|name>
+                              Tri des processus (defaut: name => COMMAND)
+  --limit <n>                 Limiter le nombre de lignes affichees (0 = sans limite)
+  --action <info|witr|witr-tree|witr-warnings|witr-verbose|kill|kill9>
+                              Executer une action sur un PID
+  --pid <pid[,pid...]>        PID cible pour --action
+  --id <id[,id...]>           ID cible (depuis la liste) pour --action
+  --completion <shell>        Generer la completion shell (zsh)
+  -h, --help                  Afficher cette aide
+
+Exemples:
+  mesprocessus
+  mesprocessus --ui plain --sort mem --limit 40
+  mesprocessus --action witr --pid 1234
+  mesprocessus --action info --id 12
+  mesprocessus --action kill --pid 1234,4567
+USAGE
+}
+
+die() {
+  print -u2 -- "[!] $*"
+  exit 1
+}
+
+require_cmd() {
+  local cmd="$1"
+  command -v "$cmd" >/dev/null 2>&1 || die "Commande requise introuvable: $cmd"
+}
+
+is_interactive_tty() {
+  [[ -t 0 && -t 1 && -t 2 && -n "${TERM:-}" ]]
+}
+
+cleanup() {
+  [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]] && rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+emit_generic_completion() {
+  local cmd="mesprocessus"
+  local fn="_mesprocessus_completion"
+  cat <<EOC
+#compdef ${cmd}
+${fn}() {
+  _arguments -s \\
+    '--ui[Mode d affichage]:mode:(mestableaux mestables tabiew plain)' \\
+    '--sort[Tri principal]:sort:(name cpu mem rss pid)' \\
+    '--limit[Limiter le nombre de processus]:n' \\
+    '--action[Action sur un PID]:action:(info witr witr-tree witr-warnings witr-verbose kill kill9)' \\
+    '--pid[PID cible, ou liste separee par virgules]:pid' \\
+    '--id[ID cible depuis la liste]:id' \\
+    '--completion[Generer la completion shell]:shell:(zsh)' \\
+    '(-h --help)'{-h,--help}'[Afficher l aide]'
+}
+compdef ${fn} ${cmd}
+EOC
+}
+
+handle_completion_request() {
+  local arg1="${1:-}"
+  local arg2="${2:-}"
+  local completion_file="$THIS_DIR/_mesprocessus.completion.zsh"
+
+  case "$arg1" in
+    --completion)
+      [[ "$arg2" == "zsh" ]] || { print -u2 -- "Usage: mesprocessus --completion zsh"; return 2; }
+      [[ -r "$completion_file" ]] && cat "$completion_file" || emit_generic_completion
+      return 0
+      ;;
+    --completion=*)
+      [[ "${arg1#--completion=}" == "zsh" ]] || { print -u2 -- "Usage: mesprocessus --completion zsh"; return 2; }
+      [[ -r "$completion_file" ]] && cat "$completion_file" || emit_generic_completion
+      return 0
+      ;;
+    completion)
+      [[ "$arg2" == "zsh" ]] || { print -u2 -- "Usage: mesprocessus completion zsh"; return 2; }
+      [[ -r "$completion_file" ]] && cat "$completion_file" || emit_generic_completion
+      return 0
+      ;;
+  esac
+
+  return 1
+}
+
+setup_tmp_files() {
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mesprocessus.XXXXXX")"
+  PROCESS_TSV_RAW="$TMP_DIR/process_raw.tsv"
+  PROCESS_TSV="$TMP_DIR/process.tsv"
+  PROCESS_TSV_SELECTED="$TMP_DIR/process_selected.tsv"
+  PROCESS_TSV_NUMBERED="$TMP_DIR/process_numbered.tsv"
+  HOOKS_JSON="$TMP_DIR/hooks.json"
+}
+
+collect_process_table() {
+  ps -axo pid,ppid,user,%cpu,%mem,rss,comm,args \
+    | awk -v OFS='\t' '
+      NR == 1 { next }
+      {
+        pid = $1
+        ppid = $2
+        user = $3
+        cpu = $4
+        mem = $5
+        rss_mb = $6 / 1024
+
+        args = ""
+        for (i = 8; i <= NF; i++) {
+          args = args ((i == 8) ? "" : " ") $i
+        }
+
+        # macOS tronque souvent la colonne COMM; on derive COMMAND depuis ARGS.
+        if (match(args, /^.*\.app\/Contents\/MacOS\/[^[:space:]]+/)) {
+          comm = substr(args, RSTART, RLENGTH)
+        } else {
+          split(args, toks, /[[:space:]]+/)
+          comm = toks[1]
+        }
+        if (comm == "") {
+          comm = $7
+        }
+
+        printf "%s\t%s\t%s\t%s\t%s\t%.1f\t%s\t%s\n", pid, ppid, user, cpu, mem, rss_mb, comm, args
+      }
+    ' > "$PROCESS_TSV_RAW"
+
+  case "$SORT_BY" in
+    cpu)  sort -t$'\t' -k4,4nr "$PROCESS_TSV_RAW" > "$PROCESS_TSV_RAW.sorted" ;;
+    mem)  sort -t$'\t' -k5,5nr "$PROCESS_TSV_RAW" > "$PROCESS_TSV_RAW.sorted" ;;
+    rss)  sort -t$'\t' -k6,6nr "$PROCESS_TSV_RAW" > "$PROCESS_TSV_RAW.sorted" ;;
+    pid)  sort -t$'\t' -k1,1n  "$PROCESS_TSV_RAW" > "$PROCESS_TSV_RAW.sorted" ;;
+    name) sort -t$'\t' -k7,7   "$PROCESS_TSV_RAW" > "$PROCESS_TSV_RAW.sorted" ;;
+    *) die "Tri non supporte: $SORT_BY" ;;
+  esac
+
+  if [[ "$LIMIT" -gt 0 ]]; then
+    head -n "$LIMIT" "$PROCESS_TSV_RAW.sorted" > "$PROCESS_TSV_SELECTED"
+  else
+    cat "$PROCESS_TSV_RAW.sorted" > "$PROCESS_TSV_SELECTED"
+  fi
+
+  awk -F'\t' -v OFS='\t' '{ print NR, $1, $2, $3, $4, $5, $6, $7, $8 }' \
+    "$PROCESS_TSV_SELECTED" > "$PROCESS_TSV_NUMBERED"
+
+  {
+    print -- "ID\tPID\tPPID\tUser\tCPU%\tMEM%\tRAM_MB\tCommand\tArgs"
+    cat "$PROCESS_TSV_NUMBERED"
+  } > "$PROCESS_TSV"
+}
+
+collect_with_feedback() {
+  if [[ "$SILENT_MODE" -eq 1 ]]; then
+    collect_process_table
+    return 0
+  fi
+
+  if [[ "$UI_MODE" == "mestableaux" && is_interactive_tty && -x "$THIS_DIR/bin/mesprocessus-spin" ]]; then
+    (
+      collect_process_table
+    ) &
+    local collect_pid=$!
+    "$THIS_DIR/bin/mesprocessus-spin" --title "Analyse des processus en cours..." --pid "$collect_pid" || true
+    local rc=0
+    wait "$collect_pid" || rc=$?
+    return "$rc"
+  fi
+
+  if [[ "$UI_MODE" == "mestableaux" ]] && is_interactive_tty; then
+    collect_process_table
+    return 0
+  fi
+
+  print -- "[+] Analyse des processus en cours..."
+  collect_process_table
+}
+
+print_plain_table() {
+  if command -v column >/dev/null 2>&1; then
+    column -t -s $'\t' "$PROCESS_TSV"
+  else
+    cat "$PROCESS_TSV"
+  fi
+}
+
+print_table() {
+  if [[ "$UI_MODE" == "mestableaux" && is_interactive_tty ]]; then
+    run_mestableaux_ui
+    return 0
+  fi
+
+  local count
+  count="$(awk 'END { if (NR > 0) print NR - 1; else print 0 }' "$PROCESS_TSV")"
+  print -- "[+] ${count} processus trouves"
+
+  if [[ "$UI_MODE" == "mestableaux" ]]; then
+    print -- "[i] TTY non interactif detecte, fallback en mode plain."
+  fi
+
+  print_plain_table
+
+  print -- "[i] Actions CLI: mesprocessus --action <...> --pid <PID> | --id <ID>"
+  print -- "[i] Dans mestableaux: i=info(witr), k=kill, K=kill -9, w/W/a/v=witr."
+}
+
+build_hooks_manifest() {
+  jq -n --arg script "$SCRIPT_PATH" '
+    {
+      version: "1",
+      context: "mesprocessus",
+      row_id_field: "ID",
+      actions: [
+        {
+          key: "i",
+          label: "Info",
+          command: ($script + " --action info --pid ${ROW_PID} --ui plain"),
+          confirm: false,
+          destructive: false,
+          refresh_after: false,
+          visible_when: "PID nonempty"
+        },
+        {
+          key: "k",
+          label: "Kill",
+          command: ($script + " --action kill --pid ${ROW_PID} --ui plain"),
+          confirm: true,
+          destructive: true,
+          refresh_after: true,
+          visible_when: "PID nonempty"
+        },
+        {
+          key: "K",
+          label: "Kill -9",
+          command: ($script + " --action kill9 --pid ${ROW_PID} --ui plain"),
+          confirm: true,
+          destructive: true,
+          refresh_after: true,
+          visible_when: "PID nonempty"
+        },
+        {
+          key: "w",
+          label: "Witr",
+          command: ($script + " --action witr --pid ${ROW_PID} --ui plain"),
+          confirm: false,
+          destructive: false,
+          refresh_after: false,
+          visible_when: "PID nonempty"
+        },
+        {
+          key: "W",
+          label: "Witr Tree",
+          command: ($script + " --action witr-tree --pid ${ROW_PID} --ui plain"),
+          confirm: false,
+          destructive: false,
+          refresh_after: false,
+          visible_when: "PID nonempty"
+        },
+        {
+          key: "a",
+          label: "Witr Warnings",
+          command: ($script + " --action witr-warnings --pid ${ROW_PID} --ui plain"),
+          confirm: false,
+          destructive: false,
+          refresh_after: false,
+          visible_when: "PID nonempty"
+        },
+        {
+          key: "v",
+          label: "Witr Verbose",
+          command: ($script + " --action witr-verbose --pid ${ROW_PID} --ui plain"),
+          confirm: false,
+          destructive: false,
+          refresh_after: false,
+          visible_when: "PID nonempty"
+        }
+      ]
+    }
+  ' > "$HOOKS_JSON"
+}
+
+run_mestableaux_ui() {
+  require_cmd jq
+  require_cmd mestableaux
+  build_hooks_manifest
+  local refresh_cmd
+  refresh_cmd="$SCRIPT_PATH --ui plain --sort ${(q)SORT_BY} --limit ${(q)LIMIT}"
+  refresh_cmd="$refresh_cmd --__mestableaux-refresh-table ${(q)PROCESS_TSV} --__mestableaux-refresh-hooks ${(q)HOOKS_JSON}"
+
+  mestableaux --theme auto --format tsv --hooks "$HOOKS_JSON" --title "mesprocessus" \
+    --state-key "mesprocessus-v2" \
+    --default-sort "Command:asc" \
+    --refresh-cmd "$refresh_cmd" "$PROCESS_TSV"
+}
+
+normalize_pid_list() {
+  local raw="$1"
+  print -r -- "$raw" | tr ',;' ' ' | tr -s '[:space:]' '\n' | sed '/^$/d'
+}
+
+normalize_id_list() {
+  local raw="$1"
+  print -r -- "$raw" | tr ',;' ' ' | tr -s '[:space:]' '\n' | sed '/^$/d'
+}
+
+validate_pid() {
+  local pid="$1"
+  [[ "$pid" =~ '^[0-9]+$' ]] || die "PID invalide: $pid"
+}
+
+validate_id() {
+  local id="$1"
+  [[ "$id" =~ '^[0-9]+$' ]] || die "ID invalide: $id"
+}
+
+pid_from_display_id() {
+  local id="$1"
+  awk -F'\t' -v id="$id" 'NR > 1 && $1 == id { print $2; exit }' "$PROCESS_TSV"
+}
+
+run_info_action() {
+  local pid="$1"
+  run_witr_action "$pid" "witr"
+}
+
+run_witr_action() {
+  local pid="$1"
+  local mode="$2"
+
+  require_cmd witr
+
+  case "$mode" in
+    witr)          witr --pid "$pid" ;;
+    witr-tree)     witr --pid "$pid" --tree ;;
+    witr-warnings) witr --pid "$pid" --warnings ;;
+    witr-verbose)  witr --pid "$pid" --verbose ;;
+    *) die "Mode witr invalide: $mode" ;;
+  esac
+}
+
+run_action_for_pid() {
+  local pid="$1"
+  local action="$2"
+
+  validate_pid "$pid"
+
+  case "$action" in
+    info)
+      print -- "[+] Witr PID $pid (info)"
+      run_info_action "$pid"
+      ;;
+    witr|witr-tree|witr-warnings|witr-verbose)
+      print -- "[+] Witr PID $pid ($action)"
+      run_witr_action "$pid" "$action"
+      ;;
+    kill)
+      print -- "[+] kill $pid"
+      kill "$pid"
+      ;;
+    kill9)
+      print -- "[+] kill -9 $pid"
+      kill -9 "$pid"
+      ;;
+    *)
+      die "Action non supportee: $action"
+      ;;
+  esac
+}
+
+run_action() {
+  [[ -n "$ACTION" ]] || return 0
+  if [[ -z "$PID_INPUT" && -z "$ID_INPUT" ]]; then
+    die "--action exige --pid ou --id"
+  fi
+
+  local pid id
+
+  if [[ -n "$PID_INPUT" ]]; then
+    while IFS= read -r pid; do
+      [[ -n "$pid" ]] || continue
+      run_action_for_pid "$pid" "$ACTION"
+    done < <(normalize_pid_list "$PID_INPUT")
+    return 0
+  fi
+
+  setup_tmp_files
+  collect_process_table
+
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    validate_id "$id"
+    pid="$(pid_from_display_id "$id")"
+    [[ -n "$pid" ]] || die "ID introuvable dans la liste courante: $id"
+    run_action_for_pid "$pid" "$ACTION"
+  done < <(normalize_id_list "$ID_INPUT")
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --ui)
+        [[ $# -ge 2 ]] || die "Option --ui attend une valeur"
+        UI_MODE="$2"
+        shift 2
+        ;;
+      --sort)
+        [[ $# -ge 2 ]] || die "Option --sort attend une valeur"
+        SORT_BY="$2"
+        shift 2
+        ;;
+      --limit)
+        [[ $# -ge 2 ]] || die "Option --limit attend une valeur"
+        LIMIT="$2"
+        shift 2
+        ;;
+      --action)
+        [[ $# -ge 2 ]] || die "Option --action attend une valeur"
+        ACTION="$2"
+        shift 2
+        ;;
+      --pid)
+        [[ $# -ge 2 ]] || die "Option --pid attend une valeur"
+        PID_INPUT="$2"
+        shift 2
+        ;;
+      --id)
+        [[ $# -ge 2 ]] || die "Option --id attend une valeur"
+        ID_INPUT="$2"
+        shift 2
+        ;;
+      --__mestableaux-refresh-table|--__mestables-refresh-table)
+        [[ $# -ge 2 ]] || die "Option --__mestableaux-refresh-table attend une valeur"
+        REFRESH_TABLE_PATH="$2"
+        INTERNAL_REFRESH=1
+        SILENT_MODE=1
+        shift 2
+        ;;
+      --__mestableaux-refresh-hooks|--__mestables-refresh-hooks)
+        [[ $# -ge 2 ]] || die "Option --__mestableaux-refresh-hooks attend une valeur"
+        REFRESH_HOOKS_PATH="$2"
+        INTERNAL_REFRESH=1
+        SILENT_MODE=1
+        shift 2
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "Option inconnue: $1"
+        ;;
+    esac
+  done
+
+  case "$UI_MODE" in
+    mestableaux|mestables|tabiew|plain) ;;
+    *) die "Valeur invalide pour --ui: $UI_MODE (attendu: mestableaux|mestables|tabiew|plain)" ;;
+  esac
+
+  if [[ "$UI_MODE" == "tabiew" || "$UI_MODE" == "mestables" ]]; then
+    UI_MODE="mestableaux"
+  fi
+
+  case "$SORT_BY" in
+    cpu|mem|rss|pid|name) ;;
+    *) die "Valeur invalide pour --sort: $SORT_BY (attendu: cpu|mem|rss|pid|name)" ;;
+  esac
+
+  [[ "$LIMIT" =~ '^[0-9]+$' ]] || die "--limit doit etre un entier >= 0"
+
+  if [[ -n "$ACTION" ]]; then
+    case "$ACTION" in
+      info|witr|witr-tree|witr-warnings|witr-verbose|kill|kill9) ;;
+      *) die "Valeur invalide pour --action: $ACTION" ;;
+    esac
+
+    if [[ -n "$PID_INPUT" && -n "$ID_INPUT" ]]; then
+      die "--action accepte soit --pid soit --id, pas les deux"
+    fi
+  fi
+
+  if [[ "$INTERNAL_REFRESH" -eq 1 ]]; then
+    [[ -n "$REFRESH_TABLE_PATH" ]] || die "--__mestableaux-refresh-table requis"
+    [[ -n "$REFRESH_HOOKS_PATH" ]] || die "--__mestableaux-refresh-hooks requis"
+  fi
+}
+
+main() {
+  if handle_completion_request "$@"; then
+    exit 0
+  else
+    local completion_rc=$?
+    if (( completion_rc != 1 )); then
+      exit "$completion_rc"
+    fi
+  fi
+
+  parse_args "$@"
+
+  if [[ -n "$ACTION" ]]; then
+    run_action
+    exit 0
+  fi
+
+  setup_tmp_files
+
+  if [[ "$INTERNAL_REFRESH" -eq 1 ]]; then
+    mkdir -p "${REFRESH_TABLE_PATH:h}" "${REFRESH_HOOKS_PATH:h}"
+    PROCESS_TSV="$REFRESH_TABLE_PATH"
+    HOOKS_JSON="$REFRESH_HOOKS_PATH"
+    collect_with_feedback
+    build_hooks_manifest
+    exit 0
+  fi
+
+  collect_with_feedback
+  print_table
+}
+
+main "$@"
